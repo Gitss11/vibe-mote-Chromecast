@@ -481,15 +481,22 @@ class Sink:
 
     def feed_adpcm(self, frame: bytes):
         if not frame or not self.alive:
-            return
+            return False
         with self.decode_lock:
+            if not self.alive:
+                return False
             self.frames += 1
             self._feed_pcm(self.decoder.decode(frame))
+        return True
 
     def feed_sample(self, sample: int):
         if self.alive:
             with self.decode_lock:
+                if not self.alive:
+                    return False
                 self._feed_pcm([sample])
+            return True
+        return False
 
     def _feed_pcm(self, pcm):
         x = self.dc.process(pcm)
@@ -908,6 +915,8 @@ class VoiceRole(threading.Thread):
         self._negotiated_codec = 2
         self._frame_size = 0
         self._caps_negotiated = False
+        self._sync_state = None
+        self._last_audio_at = 0.0
         self._zero_audio_streak = 0
         self._last_audio_recovery = 0.0
         self._recover_audio_session = False
@@ -916,6 +925,7 @@ class VoiceRole(threading.Thread):
         self._relay_warned = False
         self._audio_task = None
         self._watch = None
+        self._early_audio = []
         self._client = None
         self._loop = None
 
@@ -1592,6 +1602,7 @@ class VoiceRole(threading.Thread):
         self._active = False
         self._opening = False
         self._start_pending = False
+        self._early_audio.clear()
         self._voice_triggered = False
         self._key_down = False
         self._audio_seen = False
@@ -1599,6 +1610,8 @@ class VoiceRole(threading.Thread):
         self._negotiated_codec = 2
         self._frame_size = 0
         self._caps_negotiated = False
+        self._sync_state = None
+        self._last_audio_at = 0.0
         self._session_frames = 0
         self._session_audio_bytes = 0
         self._session_predictor_samples = 0
@@ -1609,6 +1622,7 @@ class VoiceRole(threading.Thread):
         status_lock = asyncio.Lock()
         bad_frame_logged = False
         early_audio = []
+        self._early_audio = early_audio
 
         def schedule(coro):
             task = asyncio.create_task(coro)
@@ -1652,19 +1666,23 @@ class VoiceRole(threading.Thread):
             if not payload:
                 return
             sample_rate = 8000 if self._negotiated_codec == 1 else 16000
+            consumed = False
             if self.sink:
                 try:
                     self.sink.set_sample_rate(sample_rate)
                     if self._protocol_version == 0x0004:
                         predictor = int.from_bytes(raw[3:5], "big", signed=True)
                         self.sink.set_decoder_state(predictor, raw[5])
-                        self.sink.feed_sample(predictor)
-                        self._session_predictor_samples += 1
-                    self.sink.feed_adpcm(payload)
+                        if self.sink.feed_sample(predictor):
+                            self._session_predictor_samples += 1
+                    consumed = self.sink.feed_adpcm(payload)
                 except Exception:
                     pass
+            if not consumed:
+                return
             self._session_frames += 1
             self._session_audio_bytes += len(payload)
+            self._last_audio_at = time.monotonic()
             if not self._audio_seen:
                 self._audio_seen = True
                 self._zero_audio_streak = 0
@@ -1830,30 +1848,41 @@ class VoiceRole(threading.Thread):
         self._active = False
         self._opening = False
         self._start_pending = False
+        self._early_audio.clear()
         self._voice_triggered = False
         self._audio_seen = False
         self._session_predictor_samples = 0
         return was_active, n
 
     async def _audio_watchdog(self, client, ctl, generation, status_lock=None):
-        await asyncio.sleep(ATVV_AUDIO_TIMEOUT)
-        if status_lock is None:
-            await self._audio_watchdog_locked(client, ctl, generation)
-            return
-        async with status_lock:
-            await self._audio_watchdog_locked(client, ctl, generation)
+        delay = ATVV_AUDIO_TIMEOUT
+        while True:
+            await asyncio.sleep(delay)
+            if status_lock is None:
+                delay = await self._audio_watchdog_locked(client, ctl, generation)
+            else:
+                async with status_lock:
+                    delay = await self._audio_watchdog_locked(client, ctl, generation)
+            if delay is None or delay <= 0:
+                return
 
     async def _audio_watchdog_locked(self, client, ctl, generation):
         if (client is not self._client or generation != self._stream_generation
-                or not (self._active or self._opening) or self._session_frames):
-            return
-        self._log(f"语音：等待音频 {ATVV_AUDIO_TIMEOUT:.0f}s 超时，关闭本次录音流")
+                or not (self._active or self._opening)):
+            return None
+        last_audio = self._last_audio_at or self._started_at
+        remaining = ATVV_AUDIO_TIMEOUT - (time.monotonic() - last_audio)
+        if remaining > 0:
+            return remaining
+        waiting = "等待首帧" if not self._session_frames else "音频中途停滞"
+        self._log(f"语音：{waiting} {ATVV_AUDIO_TIMEOUT:.0f}s 超时，关闭本次录音流")
         was_active, _ = self._finish_stream("音频等待超时")
         if was_active:
             if self._protocol_version == 0x0004:
                 await self._write_ctl(client, ctl, b"\x0D")
             else:
                 await self._write_ctl(client, ctl, bytes([0x0D, self._stream_id]))
+        return 0
 
     async def _handle_status(self, b, client, ctl, caps_ready, schedule,
                              status_lock=None, drain_audio=None):
@@ -1868,6 +1897,7 @@ class VoiceRole(threading.Thread):
                     codec = b[1]
                     self._negotiated_codec = codec
                     predictor = int.from_bytes(b[4:6], "big", signed=True)
+                    self._sync_state = (codec, predictor, b[6])
                     if self.sink:
                         self.sink.set_sample_rate(8000 if codec == 1 else 16000)
                         self.sink.reset()
@@ -1884,6 +1914,7 @@ class VoiceRole(threading.Thread):
                     return
                 self._opening = True
                 self._voice_triggered = False
+                self._last_audio_at = time.monotonic()
                 self._session_frames = 0
                 self._session_audio_bytes = 0
                 self._session_predictor_samples = 0
@@ -1896,6 +1927,8 @@ class VoiceRole(threading.Thread):
                     payload = b"\x0C\x00"
                 if await self._write_ctl(client, ctl, payload):
                     schedule(self._audio_watchdog(client, ctl, generation, status_lock))
+                else:
+                    self._finish_stream("MIC_OPEN 发送失败", count_zero=False)
                 return
             if op == 0x04:
                 self._start_pending = False
@@ -1917,6 +1950,7 @@ class VoiceRole(threading.Thread):
                 self._session_audio_bytes = 0
                 self._session_predictor_samples = 0
                 self._started_at = time.monotonic()
+                self._last_audio_at = self._started_at
                 self._stream_generation += 1
                 if self.sink:
                     self.sink.set_sample_rate(8000 if self._negotiated_codec == 1 else 16000)
@@ -1924,6 +1958,9 @@ class VoiceRole(threading.Thread):
                         self.sink.reset()
                     else:
                         self.sink.clear_buffer()
+                        if self._sync_state:
+                            codec, predictor, index = self._sync_state
+                            self.sink.set_decoder_state(predictor, index)
                 codec = "8kHz" if self._negotiated_codec == 1 else "16kHz"
                 self._log(f"语音：AUDIO_START {b.hex()}（reason={reason}，codec={codec}，"
                           f"stream={self._stream_id}）—— 等首帧后再按语音键")

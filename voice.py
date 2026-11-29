@@ -3,13 +3,13 @@
 
 两条链路都在 ATVV 私有服务（ab5e0001）上，和普通按键走的 HID 完全不同：
 
-    ab5e0002  控制特征（写）   —— 连上后发一次 GET_CAPS 让遥控器进录音态
-    ab5e0003  音频特征（通知） —— 16kHz IMA ADPCM，128 字节一帧，无帧头
-    ab5e0004  状态特征（通知） —— b[0]==0x04 按住语音键 / 0x00 松开
+    ab5e0002  TX（写）        —— GET_CAPS / MIC_OPEN / MIC_CLOSE
+    ab5e0003  RX（通知）      —— IMA ADPCM 音频帧
+    ab5e0004  CTL（通知）     —— 能力协商、音频开始/结束、解码器同步
 
-音频处理全部用纯 Python（不依赖 numpy）：128B ADPCM → 256 个 16k 样本 →
-去直流 → 线性插值升到 48k → 增益 / AGC → 软限幅 → 虚拟声卡。
-16k 解码 + 48k 输出一共才 6.4 万样本/秒，纯 Python 绰绰有余。
+支持 ATVV v0.4 和 v1.0。v1.0 的音频帧无帧头，采样率由 AUDIO_START 指定；
+v0.4 使用 8kHz，每帧带 6 字节解码器状态。音频处理全部用纯 Python
+（不依赖 numpy），重采样到 48k 后经增益 / AGC / 软限幅写入虚拟声卡。
 
 ★ 铁律：遥控器的 BLE 通道同一时间只能有一个客户端。第二个客户端拿到的
   服务表只剩 4 个基础服务（1800/1801/180a/180f），ATVV 会整个消失 ——
@@ -130,9 +130,12 @@ def _cable_naming_hint(en=False):
 
 UNSTICK_COOLDOWN = 600.0        # 自动解卡最短间隔（秒）：别把用户蓝牙反复关开
 AUTO_HEAL_COOLDOWN = 600.0      # 会话自愈（重启客户端）最短间隔（秒）
-HEALED_FAST_TRIES = 2
+HEALED_FAST_TRIES = 5
 HEALED_FAST_TIMEOUT = 6.0
 HEALED_FAST_DELAY = 0.5
+ATVV_AUDIO_TIMEOUT = 5.0
+ATVV_ZERO_AUDIO_STREAK = 3
+ATVV_AUDIO_RECOVERY_COOLDOWN = 60.0
 
 
 async def unstick_bluetooth():
@@ -411,12 +414,14 @@ class Sink:
         self.soft_k = soft_k
         self.on_log = on_log or (lambda m: None)
         self.lock = threading.Lock()
+        self.decode_lock = threading.RLock()
         self.buf = bytearray()
         self.max_bytes = int(SR_OUT * 0.2) * 4      # 200ms 立体声 int16
         self.stream = None
         self.thread = None
         self.run_flag = threading.Event()
         self.alive = False                  # 出口是否可用（看护任务据此重建）
+        self.sample_rate = SR_IN
         self.decoder = ImaDecoder()
         self.dc = DcBlocker()
         self.hp = HighPass(HP_FC, SR_IN)     # ★ 去掉低频漂移/隆隆声，让 AGC 盯着人声
@@ -460,14 +465,36 @@ class Sink:
                     return
                 time.sleep(0.02)
 
+    def set_sample_rate(self, sample_rate):
+        with self.decode_lock:
+            if sample_rate == self.sample_rate:
+                return
+            self.sample_rate = sample_rate
+            self.hp = HighPass(HP_FC, sample_rate)
+            self.rs = Resampler3x(SR_OUT // sample_rate)
+            self.reset()
+
+    def set_decoder_state(self, predictor, index):
+        with self.decode_lock:
+            self.decoder.predictor = int(predictor)
+            self.decoder.index = max(0, min(88, int(index)))
+
     def feed_adpcm(self, frame: bytes):
-        if not self.alive:
+        if not frame or not self.alive:
             return
-        self.frames += 1
-        pcm = self.decoder.decode(frame)
+        with self.decode_lock:
+            self.frames += 1
+            self._feed_pcm(self.decoder.decode(frame))
+
+    def feed_sample(self, sample: int):
+        if self.alive:
+            with self.decode_lock:
+                self._feed_pcm([sample])
+
+    def _feed_pcm(self, pcm):
         x = self.dc.process(pcm)
-        x = self.hp.process(x)                      # 高通：低频漂移在这里被拿掉
-        x = self.rs.process(x)                      # -> 48k float
+        x = self.hp.process(x)
+        x = self.rs.process(x)
         if self.use_agc:
             x = self.agc.process([v / 32768.0 for v in x])
         else:
@@ -480,19 +507,25 @@ class Sink:
                 s = 32767
             elif s < -32768:
                 s = -32768
-            out += (s & 0xFFFF).to_bytes(2, "little") * 2      # 左右同相
+            out += (s & 0xFFFF).to_bytes(2, "little") * 2
         with self.lock:
             self.buf += out
-            if len(self.buf) > self.max_bytes:                 # 超了丢最旧的
+            if len(self.buf) > self.max_bytes:
                 del self.buf[:len(self.buf) - self.max_bytes]
 
+    def clear_buffer(self):
+        with self.decode_lock:
+            with self.lock:
+                self.buf.clear()
+
     def reset(self):
-        with self.lock:
-            self.buf.clear()
-        self.decoder.reset()
-        self.dc.x1 = self.dc.y1 = 0.0
-        self.hp.reset()
-        self.rs.prev = 0.0
+        with self.decode_lock:
+            with self.lock:
+                self.buf.clear()
+            self.decoder.reset()
+            self.dc.x1 = self.dc.y1 = 0.0
+            self.hp.reset()
+            self.rs.prev = 0.0
 
     def stop(self):
         self.alive = False
@@ -839,6 +872,7 @@ class VoiceRole(threading.Thread):
         self._just_healed = bool(just_healed)
         self._healed_fast_attempts = 0
         self._healed_fast_scheduled = not self._just_healed
+        self._healed_addr_only = False
         self.addr = addr
         cfg = dict(audio or {})
         self.gain = float(cfg.get("gain", 4.0))
@@ -859,7 +893,25 @@ class VoiceRole(threading.Thread):
         self.battery = None                 # 遥控器电量（0-100），连接时读一次 Battery Level
         self._battery_warned = False        # 低电量提醒只写一次，别刷日志
         self._session_frames = 0
+        self._session_audio_bytes = 0
+        self._session_predictor_samples = 0
         self._active = False
+        self._opening = False
+        self._voice_triggered = False
+        self._key_down = False
+        self._audio_seen = False
+        self._start_pending = False
+        self._started_at = 0.0
+        self._stream_id = 0
+        self._stream_generation = 0
+        self._protocol_version = 0x0100
+        self._negotiated_codec = 2
+        self._frame_size = 0
+        self._caps_negotiated = False
+        self._zero_audio_streak = 0
+        self._last_audio_recovery = 0.0
+        self._recover_audio_session = False
+        self._pending_connects = set()
         self._cable_warned = False
         self._relay_warned = False
         self._audio_task = None
@@ -1184,7 +1236,7 @@ class VoiceRole(threading.Thread):
     async def _connect_wait(self, client, timeout):
         """超时后**不等**这个连接：bleak 的 WinRT 连接底层是 COM IAsyncAction，
         被 asyncio.wait_for 取消时不会真正中断（会卡死 30s+）。
-        所以只等一段时间，没完成就放手，另挂回调收尾。"""
+        超时任务交给收尾协程，后续会话等它结束后才允许发起新连接。"""
         task = asyncio.ensure_future(client.connect())
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if done:
@@ -1195,8 +1247,20 @@ class VoiceRole(threading.Thread):
                 self._log(f"语音：连接失败 {type(e).__name__}: {e}")
                 return False
         self._log(f"语音：连接超时（{timeout:.0f}s）—— 遥控器多半在休眠")
-        task.add_done_callback(lambda t: asyncio.ensure_future(self._reap(t, client)))
+        if self._client is client:
+            self._client = None
+        reap = asyncio.create_task(self._reap(task, client))
+        self._pending_connects.add(reap)
+        reap.add_done_callback(self._pending_connects.discard)
         return False
+
+    async def _wait_pending_connects(self, timeout=0.5):
+        while self._pending_connects:
+            done, _ = await asyncio.wait(tuple(self._pending_connects), timeout=timeout)
+            self._pending_connects.difference_update(done)
+            if not done:
+                return False
+        return True
 
     async def _reap(self, task, client):
         """迟到的连接：真连上了就关掉，别占着设备。"""
@@ -1205,7 +1269,7 @@ class VoiceRole(threading.Thread):
         except Exception:
             return
         try:
-            if client.is_connected and client is not self._client:
+            if client.is_connected:
                 await client.disconnect()
         except Exception:
             pass
@@ -1227,13 +1291,18 @@ class VoiceRole(threading.Thread):
             pass
 
     async def _connect_healed_fast(self):
-        self._log("语音：刚自愈，走快速重连（按配对记录直连，跳过无效扫描）…")
-        dev = await self._device_with_details()
-        if dev is None:
-            return False
+        from bleak.backends.device import BLEDevice
+
+        self._healed_addr_only = True
+        self._log("语音：刚自愈，走快速重连（地址直连，跳过设备对象预取和无效扫描）…")
+        started = time.monotonic()
+        dev = BLEDevice(self.addr, "Chromecast Remote", None)
         client = self._new_client(dev, HEALED_FAST_TIMEOUT)
         self._client = client
-        return await self._connect_wait(client, HEALED_FAST_TIMEOUT)
+        ok = await self._connect_wait(client, HEALED_FAST_TIMEOUT)
+        self._log(f"语音：快速直连{'成功' if ok else '未完成'}，"
+                  f"耗时 {time.monotonic() - started:.1f}s")
+        return ok
 
     async def _loop_sessions(self):
         while not self.stop_flag.is_set():
@@ -1273,6 +1342,8 @@ class VoiceRole(threading.Thread):
                 delay = min(3.0 * (2 ** min(fails, 4)), 45.0)
                 if getattr(self, "_healed_fast_attempts", 0) > 0:
                     delay = HEALED_FAST_DELAY
+                if getattr(self, "_recover_audio_session", False):
+                    delay = HEALED_FAST_DELAY
                 if fails >= 8 and fails % 8 == 0:
                     self._log(f"语音：已连续 {fails} 次没连上，退避到 {delay:.0f} 秒；"
                               f"若一直这样，关开一次蓝牙开关再重试")
@@ -1302,6 +1373,7 @@ class VoiceRole(threading.Thread):
             from bleak.backends.device import BLEDevice
         except Exception:
             return None
+        started = time.monotonic()
         try:
             n = int(str(self.addr).replace(":", "").replace("-", ""), 16)
         except Exception:
@@ -1313,6 +1385,9 @@ class VoiceRole(threading.Thread):
             return None
         if dev is None:
             return None
+        elapsed = time.monotonic() - started
+        if elapsed >= 2.0:
+            self._log(f"语音：按地址取设备对象耗时 {elapsed:.1f}s")
         h = "%012X" % int(dev.bluetooth_address)
         mac = ":".join(h[i:i + 2] for i in range(0, 12, 2))
         return BLEDevice(mac, dev.name or "Chromecast Remote", dev)
@@ -1321,6 +1396,9 @@ class VoiceRole(threading.Thread):
         from bleak import BleakScanner
         from bleak.backends.device import BLEDevice
 
+        if self._recover_audio_session:
+            self._healed_addr_only = True
+        self._recover_audio_session = False
         self._session_ok = False
         if not (self.addr or "").strip():
             # 出厂默认地址是空的（不把开发机那支遥控器的地址写进公开仓库），
@@ -1333,6 +1411,9 @@ class VoiceRole(threading.Thread):
                                "No remote address yet (scan it on the Settings page)")
             return
         self._no_addr = False
+        if not await self._wait_pending_connects():
+            self._log("语音：上一条超时连接仍在收尾，暂不并发重连")
+            return
         await self._close_current()
         self._log(f"语音：连接遥控器 {self.addr} …")
         used_fast = self._just_healed and self._healed_fast_attempts > 0
@@ -1341,18 +1422,25 @@ class VoiceRole(threading.Thread):
             self._healed_fast_attempts -= 1
             ok = await self._connect_healed_fast()
             if not ok:
-                self._log("语音：快速重连没成 —— 本轮回退普通连接流程")
                 await self._close_current()
+                self._log(f"语音：快速重连没成；还剩 {self._healed_fast_attempts} 轮，"
+                          "继续地址直连，不插入无效扫描")
 
-        if not used_fast or not ok:
-            dev = await self._device_with_details()
-            if dev is None:
+        if not used_fast:
+            if getattr(self, "_healed_addr_only", False):
                 dev = BLEDevice(self.addr, "Chromecast Remote", None)
+            else:
+                dev = await self._device_with_details()
+                if dev is None:
+                    dev = BLEDevice(self.addr, "Chromecast Remote", None)
             client = self._new_client(dev, 3.0)
             self._client = client
             ok = await self._connect_wait(client, 3.0)
 
             if not ok:
+                if not await self._wait_pending_connects():
+                    self._log("语音：直连超时任务仍在收尾，本轮先不扫描或再连")
+                    return
                 # 兜底：扫一次（只在设备正好在广播时有用；HID 拿着连接时它不会广播）
                 self._log("语音：直连没成，扫一次看它在不在广播（它平时不广播，属正常）…")
                 found = None
@@ -1374,7 +1462,8 @@ class VoiceRole(threading.Thread):
 
         client = self._client
         if not ok:
-            self._healed_fast_attempts = 0
+            if not used_fast:
+                self._healed_fast_attempts = 0
             self.note = i18n.L(
                 "未连上（按一下遥控器任意键会重试；一直不行就点「重置蓝牙电台」）",
                 "Not connected (press any remote button to retry; if it keeps failing use "
@@ -1436,6 +1525,7 @@ class VoiceRole(threading.Thread):
                     and 4 <= len(uuids) <= 6):
                 self._healed_fast_scheduled = True
                 self._healed_fast_attempts = HEALED_FAST_TRIES
+                self._healed_addr_only = True
                 self._log(f"语音：刚自愈仍是 {len(uuids)} 服务残表；"
                           f"接下来 {HEALED_FAST_TRIES} 轮改用快速重连")
             healed = False
@@ -1490,6 +1580,7 @@ class VoiceRole(threading.Thread):
 
         self.misses = 0
         self._healed_fast_attempts = 0
+        self._healed_addr_only = False
         self._ever_ok = True                # 本次进程里真正拿到过 ATVV（会话自愈的前提）
         self.connected = True
         self.note = i18n.L("已连接", "Connected")
@@ -1498,33 +1589,116 @@ class VoiceRole(threading.Thread):
             self.sink.reset()
 
         loop = asyncio.get_running_loop()
-        last_frame = [0.0]
+        self._active = False
+        self._opening = False
+        self._start_pending = False
+        self._voice_triggered = False
+        self._key_down = False
+        self._audio_seen = False
+        self._protocol_version = 0x0100
+        self._negotiated_codec = 2
+        self._frame_size = 0
+        self._caps_negotiated = False
+        self._session_frames = 0
+        self._session_audio_bytes = 0
+        self._session_predictor_samples = 0
+        self._recover_audio_session = False
+        self._stream_generation += 1
+        pending = set()
+        caps_ready = asyncio.Event()
+        status_lock = asyncio.Lock()
+        bad_frame_logged = False
+        early_audio = []
+
+        def schedule(coro):
+            task = asyncio.create_task(coro)
+            pending.add(task)
+            task.add_done_callback(pending.discard)
+            return task
 
         def on_status(_c, data: bytearray):
             b = bytes(data)
             if not b:
                 return
-            loop.call_soon_threadsafe(self._on_status, b)
+            if b[0] == 0x04:
+                self._start_pending = True
+            elif b[0] == 0x00:
+                self._start_pending = False
+                early_audio.clear()
 
-        def on_audio(_c, data: bytearray):
-            self.frames += 1
-            self._session_frames += 1
-            last_frame[0] = time.time()
+            async def handle_status():
+                async with status_lock:
+                    await self._handle_status(b, client, ctl, caps_ready, schedule,
+                                              status_lock=status_lock, drain_audio=drain_audio)
+
+            loop.call_soon_threadsafe(lambda: schedule(handle_status()))
+
+        def consume_audio(raw):
+            nonlocal bad_frame_logged
+            if not raw or not self._active:
+                return
+            payload = raw
+            if self._protocol_version == 0x0004:
+                if len(raw) < 6:
+                    if not bad_frame_logged:
+                        bad_frame_logged = True
+                        self._log(f"语音：v0.4 音频帧过短：{len(raw)}B")
+                    return
+                payload = raw[6:]
+            elif self._frame_size and len(raw) != self._frame_size and not bad_frame_logged:
+                bad_frame_logged = True
+                self._log(f"语音：音频通知 {len(raw)}B，协商帧 {self._frame_size}B；"
+                          "按实际通知长度收流")
+            if not payload:
+                return
+            sample_rate = 8000 if self._negotiated_codec == 1 else 16000
             if self.sink:
                 try:
-                    self.sink.feed_adpcm(bytes(data))
+                    self.sink.set_sample_rate(sample_rate)
+                    if self._protocol_version == 0x0004:
+                        predictor = int.from_bytes(raw[3:5], "big", signed=True)
+                        self.sink.set_decoder_state(predictor, raw[5])
+                        self.sink.feed_sample(predictor)
+                        self._session_predictor_samples += 1
+                    self.sink.feed_adpcm(payload)
                 except Exception:
                     pass
+            self._session_frames += 1
+            self._session_audio_bytes += len(payload)
+            if not self._audio_seen:
+                self._audio_seen = True
+                self._zero_audio_streak = 0
+                self._log(f"语音：首帧音频 {len(payload)}B，采样率 {sample_rate}Hz")
+                loop.call_soon_threadsafe(self._on_first_audio)
 
-        # 音频订阅必须先于状态订阅，避免丢掉起始帧
+        def on_audio(_c, data: bytearray):
+            raw = bytes(data)
+            self.frames += 1
+            if not raw:
+                return
+            if self._active:
+                consume_audio(raw)
+            elif self._start_pending and len(early_audio) < 4:
+                early_audio.append(raw)
+
+        def drain_audio():
+            buffered = tuple(early_audio)
+            early_audio.clear()
+            for raw in buffered:
+                consume_audio(raw)
+
+        # 音频订阅必须先于状态订阅，避免丢掉起始帧。
         await client.start_notify(audio, on_audio)
         await client.start_notify(status, on_status)
         if ctl:
-            try:
-                await client.write_gatt_char(ctl, bytes([0x0A, 0x00, 0x04, 0x00, 0x01]),
-                                             response=False)
-            except Exception as e:
-                self._log(f"语音：GET_CAPS 发送失败（不影响收流）: {e}")
+            async with status_lock:
+                ok = await self._write_ctl(client, ctl, bytes([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03]))
+            if ok:
+                try:
+                    await asyncio.wait_for(caps_ready.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    self._log("语音：2 秒内没收到能力响应，先按 v1.0 收流；"
+                              "若遥控器发 START_SEARCH 会自动按响应版本协商")
 
         how = "按一下" if self.voice.mode == "tap" else "按住"
         if self.voice.ok:
@@ -1543,52 +1717,236 @@ class VoiceRole(threading.Thread):
         except Exception:
             pass
 
-        # 用轮询 + 断线事件维持会话：任何一边退出就结束本次会话
+        # 用轮询 + 断线事件维持会话：任何一边退出就结束本次会话。
         try:
             while not self.stop_flag.is_set():
+                if self._recover_audio_session:
+                    self._log("语音：重新建立音频通知会话…")
+                    break
                 if not client.is_connected:
                     self._log("语音：连接已断开")
                     break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.25)
         finally:
+            for task in tuple(pending):
+                task.cancel()
+            if pending:
+                await asyncio.gather(*tuple(pending), return_exceptions=True)
             self.connected = False
             self.note = i18n.L("已断开", "Disconnected")
-            self.voice.release()
+            self._finish_stream("连接结束", count_zero=False)
             await self._close_current()
 
     # ---------- 语音键事件 ----------
-    def _on_status(self, b: bytes):
-        active = getattr(self, "_active", False)
-        if b[0] == 0x04 and not active:
-            self._active = True
-            self.sessions += 1
-            self._session_frames = 0
-            self._emit("key", {"id": "voice", "down": True})
-            self._log(f"语音：▼ 开始（第 {self.sessions} 次会话）")
-            if self.voice.mode == "tap":
-                self.voice.tap()
-            else:
-                self.voice.press()
-        elif b[0] == 0x00 and active:
-            self._active = False
+    async def _write_ctl(self, client, ctl, payload):
+        if ctl is None or client is not self._client:
+            return False
+        try:
+            if not client.is_connected:
+                return False
+            await client.write_gatt_char(ctl, payload, response=False)
+            self._log(f"语音：TX {payload.hex()}")
+            return True
+        except Exception as e:
+            self._log(f"语音：控制命令发送失败 {payload.hex()}：{type(e).__name__}: {e}")
+            return False
+
+    def _parse_caps(self, b):
+        if len(b) < 3:
+            return False
+        version = int.from_bytes(b[1:3], "big")
+        if version == 0x0004 and len(b) >= 9:
+            codecs = int.from_bytes(b[3:5], "big")
+            model = 0
+            frame_size = int.from_bytes(b[5:7], "big")
+        elif version == 0x0100 and len(b) >= 7:
+            codecs = b[3]
+            model = b[4]
+            frame_size = int.from_bytes(b[5:7], "big")
+        else:
+            self._log(f"语音：无法解析能力响应 {b.hex()}")
+            return False
+        self._protocol_version = version
+        self._negotiated_codec = 2 if codecs & 0x02 else 1
+        self._frame_size = frame_size
+        self._caps_negotiated = True
+        if self.sink:
+            self.sink.set_sample_rate(8000 if self._negotiated_codec == 1 else 16000)
+        models = {0: "OnRequest", 1: "PTT", 3: "HTT"}
+        self._log(f"语音：能力协商 v{version >> 8}.{version & 0xFF}，"
+                  f"codecs=0x{codecs:02x}，model={models.get(model, model)}，"
+                  f"帧大小={frame_size}B")
+        return True
+
+    def _on_first_audio(self):
+        if not self._active or not self._audio_seen or self._voice_triggered:
+            return
+        self._voice_triggered = True
+        self.sessions += 1
+        self._emit("key", {"id": "voice", "down": True})
+        delay = time.monotonic() - self._started_at
+        self._log(f"语音：▼ 开始（第 {self.sessions} 次会话，首帧延迟 {delay * 1000:.0f}ms）")
+        if self.voice.mode == "tap":
+            self.voice.tap()
             self._emit("key", {"id": "voice", "down": False})
+        else:
+            self.voice.press()
+            self._key_down = self.voice.down
+
+    def _session_seconds(self):
+        sample_rate = 8000 if self._negotiated_codec == 1 else 16000
+        return (self._session_audio_bytes * 2 + self._session_predictor_samples) / sample_rate
+
+    def _register_zero_audio(self):
+        self._zero_audio_streak += 1
+        now = time.monotonic()
+        if (self._zero_audio_streak >= ATVV_ZERO_AUDIO_STREAK
+                and now - self._last_audio_recovery >= ATVV_AUDIO_RECOVERY_COOLDOWN):
+            self._last_audio_recovery = now
+            self._zero_audio_streak = 0
+            self._recover_audio_session = True
+            self._log(f"语音：连续 {ATVV_ZERO_AUDIO_STREAK} 次没有音频帧 —— "
+                      "自动重订阅音频通知，不触发语音快捷键")
+
+    def _finish_stream(self, reason, count_zero=True):
+        was_active = self._active or self._opening
+        if self._key_down:
+            self._key_down = False
             self.voice.release()
-            n = self._session_frames
-            self._log(f"语音：▲ 结束（本段 {n} 帧音频 ≈ {n / 62.5:.1f}s）")
-            if n < 20:
-                # 按键通了、但遥控器没送音频 —— 这是另一类问题（没真正进录音态），
-                # 跟「语音键读不到」完全不是一回事，日志里必须分开说。
-                # 刚连上那十几秒里常见：ATVV 链路刚建立，遥控器自己还没进录音态。
-                self._log("语音：⚠ 音频帧太少 —— 遥控器没在送音频（多半没真正进录音态；"
-                          "刚连上时等 1～2 秒再按，或换新电池后重试）")
-            elif self.sink is None:
-                self._log("语音：⚠ 音频出口还没就绪，这段没送出去（看护任务正在重试）")
-        elif b[0] not in (0x00,):
-            # 既不是"开始说话"(0x04) 也不是"结束"(0x00)：把原始字节打出来。
-            # 遥控器换过固件/重新配对之后，通知里的操作码**有可能不一样** ——
-            # 以前这种情况会被静默丢掉，表现就是"按语音键日志一行都没有"，
-            # 让排查变成瞎猜。这里留一行原始帧，一眼就能看出它到底发了什么。
-            self._log(f"语音：未识别的状态帧 {b.hex()}（首字节 0x{b[0]:02x}）")
+            self._emit("key", {"id": "voice", "down": False})
+        n = self._session_frames
+        if was_active:
+            self._stream_generation += 1
+            if n:
+                self._zero_audio_streak = 0
+                self._log(f"语音：▲ 结束（{reason}；本段 {n} 帧音频 ≈ "
+                          f"{self._session_seconds():.1f}s）")
+                if self.sink is None:
+                    self._log("语音：⚠ 音频出口还没就绪，这段没送出去（看护任务正在重试）")
+            else:
+                self._log(f"语音：▲ 结束（{reason}；0 帧音频，未触发语音快捷键）")
+                if count_zero:
+                    self._register_zero_audio()
+        self._active = False
+        self._opening = False
+        self._start_pending = False
+        self._voice_triggered = False
+        self._audio_seen = False
+        self._session_predictor_samples = 0
+        return was_active, n
+
+    async def _audio_watchdog(self, client, ctl, generation, status_lock=None):
+        await asyncio.sleep(ATVV_AUDIO_TIMEOUT)
+        if status_lock is None:
+            await self._audio_watchdog_locked(client, ctl, generation)
+            return
+        async with status_lock:
+            await self._audio_watchdog_locked(client, ctl, generation)
+
+    async def _audio_watchdog_locked(self, client, ctl, generation):
+        if (client is not self._client or generation != self._stream_generation
+                or not (self._active or self._opening) or self._session_frames):
+            return
+        self._log(f"语音：等待音频 {ATVV_AUDIO_TIMEOUT:.0f}s 超时，关闭本次录音流")
+        was_active, _ = self._finish_stream("音频等待超时")
+        if was_active:
+            if self._protocol_version == 0x0004:
+                await self._write_ctl(client, ctl, b"\x0D")
+            else:
+                await self._write_ctl(client, ctl, bytes([0x0D, self._stream_id]))
+
+    async def _handle_status(self, b, client, ctl, caps_ready, schedule,
+                             status_lock=None, drain_audio=None):
+        try:
+            op = b[0]
+            if op == 0x0B:
+                if self._parse_caps(b):
+                    caps_ready.set()
+                return
+            if op == 0x0A:
+                if self._protocol_version == 0x0100 and len(b) >= 7:
+                    codec = b[1]
+                    self._negotiated_codec = codec
+                    predictor = int.from_bytes(b[4:6], "big", signed=True)
+                    if self.sink:
+                        self.sink.set_sample_rate(8000 if codec == 1 else 16000)
+                        self.sink.reset()
+                        self.sink.set_decoder_state(predictor, b[6])
+                self._log(f"语音：AUDIO_SYNC {b.hex()}")
+                return
+            if op == 0x08:
+                if self._active or self._opening:
+                    self._finish_stream("遥控器再次请求")
+                    if self._protocol_version == 0x0004:
+                        await self._write_ctl(client, ctl, b"\x0D")
+                    else:
+                        await self._write_ctl(client, ctl, bytes([0x0D, self._stream_id]))
+                    return
+                self._opening = True
+                self._voice_triggered = False
+                self._session_frames = 0
+                self._session_audio_bytes = 0
+                self._session_predictor_samples = 0
+                self._stream_id = 0
+                self._stream_generation += 1
+                generation = self._stream_generation
+                if self._protocol_version == 0x0004:
+                    payload = bytes([0x0C, 0x00, self._negotiated_codec])
+                else:
+                    payload = b"\x0C\x00"
+                if await self._write_ctl(client, ctl, payload):
+                    schedule(self._audio_watchdog(client, ctl, generation, status_lock))
+                return
+            if op == 0x04:
+                self._start_pending = False
+                if self._active:
+                    self._log(f"语音：忽略重复 AUDIO_START {b.hex()}")
+                    return
+                reason = b[1] if self._protocol_version == 0x0100 and len(b) >= 2 else 0
+                if self._protocol_version == 0x0100 and len(b) >= 4:
+                    self._negotiated_codec = b[2]
+                    self._stream_id = b[3]
+                else:
+                    self._stream_id = 0
+                self._active = True
+                self._opening = False
+                self._voice_triggered = False
+                self._key_down = False
+                self._audio_seen = False
+                self._session_frames = 0
+                self._session_audio_bytes = 0
+                self._session_predictor_samples = 0
+                self._started_at = time.monotonic()
+                self._stream_generation += 1
+                if self.sink:
+                    self.sink.set_sample_rate(8000 if self._negotiated_codec == 1 else 16000)
+                    if self._protocol_version == 0x0004:
+                        self.sink.reset()
+                    else:
+                        self.sink.clear_buffer()
+                codec = "8kHz" if self._negotiated_codec == 1 else "16kHz"
+                self._log(f"语音：AUDIO_START {b.hex()}（reason={reason}，codec={codec}，"
+                          f"stream={self._stream_id}）—— 等首帧后再按语音键")
+                schedule(self._audio_watchdog(client, ctl, self._stream_generation, status_lock))
+                if drain_audio:
+                    drain_audio()
+                return
+            if op == 0x00:
+                reason = b[1] if self._protocol_version == 0x0100 and len(b) >= 2 else 0
+                was_active, _ = self._finish_stream(f"AUDIO_STOP reason={reason}")
+                if was_active and not (self._protocol_version == 0x0100 and reason == 0x02):
+                    if self._protocol_version == 0x0004:
+                        await self._write_ctl(client, ctl, b"\x0D")
+                    else:
+                        await self._write_ctl(client, ctl, bytes([0x0D, self._stream_id]))
+                return
+            if op == 0x0C:
+                code = int.from_bytes(b[1:3], "big") if len(b) >= 3 else -1
+                self._finish_stream(f"MIC_OPEN_ERROR 0x{code:04x}")
+                return
+            self._log(f"语音：未识别的状态帧 {b.hex()}")
+        except Exception as e:
+            self._log(f"语音：处理状态帧失败 {b.hex()}：{type(e).__name__}: {e}")
 
     def stop(self):
         self.stop_flag.set()

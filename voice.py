@@ -130,6 +130,9 @@ def _cable_naming_hint(en=False):
 
 UNSTICK_COOLDOWN = 600.0        # 自动解卡最短间隔（秒）：别把用户蓝牙反复关开
 AUTO_HEAL_COOLDOWN = 600.0      # 会话自愈（重启客户端）最短间隔（秒）
+HEALED_FAST_TRIES = 2
+HEALED_FAST_TIMEOUT = 6.0
+HEALED_FAST_DELAY = 0.5
 
 
 async def unstick_bluetooth():
@@ -834,6 +837,8 @@ class VoiceRole(threading.Thread):
         # 刚重启的头几次枚举常常仍缺 ATVV（蓝牙链路还没彻底回过神），别急着下
         # "遥控器没有语音服务"的结论 —— 真机上 16 秒后就好了。
         self._just_healed = bool(just_healed)
+        self._healed_fast_attempts = 0
+        self._healed_fast_scheduled = not self._just_healed
         self.addr = addr
         cfg = dict(audio or {})
         self.gain = float(cfg.get("gain", 4.0))
@@ -1221,6 +1226,15 @@ class VoiceRole(threading.Thread):
         except Exception:
             pass
 
+    async def _connect_healed_fast(self):
+        self._log("语音：刚自愈，走快速重连（按配对记录直连，跳过无效扫描）…")
+        dev = await self._device_with_details()
+        if dev is None:
+            return False
+        client = self._new_client(dev, HEALED_FAST_TIMEOUT)
+        self._client = client
+        return await self._connect_wait(client, HEALED_FAST_TIMEOUT)
+
     async def _loop_sessions(self):
         while not self.stop_flag.is_set():
             try:
@@ -1257,6 +1271,8 @@ class VoiceRole(threading.Thread):
                 fails = 0 if getattr(self, "_session_ok", False) else getattr(self, "_fails", 0) + 1
                 self._fails = fails
                 delay = min(3.0 * (2 ** min(fails, 4)), 45.0)
+                if getattr(self, "_healed_fast_attempts", 0) > 0:
+                    delay = HEALED_FAST_DELAY
                 if fails >= 8 and fails % 8 == 0:
                     self._log(f"语音：已连续 {fails} 次没连上，退避到 {delay:.0f} 秒；"
                               f"若一直这样，关开一次蓝牙开关再重试")
@@ -1319,34 +1335,46 @@ class VoiceRole(threading.Thread):
         self._no_addr = False
         await self._close_current()
         self._log(f"语音：连接遥控器 {self.addr} …")
-        dev = await self._device_with_details()
-        if dev is None:
-            dev = BLEDevice(self.addr, "Chromecast Remote", None)
-        client = self._new_client(dev, 3.0)
-        self._client = client
-        ok = await self._connect_wait(client, 3.0)
+        used_fast = self._just_healed and self._healed_fast_attempts > 0
+        ok = False
+        if used_fast:
+            self._healed_fast_attempts -= 1
+            ok = await self._connect_healed_fast()
+            if not ok:
+                self._log("语音：快速重连没成 —— 本轮回退普通连接流程")
+                await self._close_current()
 
-        if not ok:
-            # 兜底：扫一次（只在设备正好在广播时有用；HID 拿着连接时它不会广播）
-            self._log("语音：直连没成，扫一次看它在不在广播（它平时不广播，属正常）…")
-            found = None
-            try:
-                found = await BleakScanner.find_device_by_address(self.addr, timeout=4.0)
-            except Exception as e:
-                self._log(f"语音：扫描异常 {type(e).__name__}: {e}")
-            if found is None:
-                self._log("语音：没扫到广播（多半被系统 HID 拿着连接）—— 重试连接")
-                # ★ 这就是"按键能用、只有语音不行"的特征：系统 HID 攥着那唯一一条 BLE 连接，
-                #   遥控器因此不广播，我们也建不起自己的 GATT 连接。连续几次都这样 → 自动解卡
-                #   （用 Windows 的 Radio API 把蓝牙关开一次；跟设置里那个开关同一个机制，
-                #    不需要管理员，也不会把电台留在禁用状态）。
-                self._stuck = getattr(self, "_stuck", 0) + 1
-                await self._maybe_unstick()
-            client = self._new_client(found or dev, 10.0)
+        if not used_fast or not ok:
+            dev = await self._device_with_details()
+            if dev is None:
+                dev = BLEDevice(self.addr, "Chromecast Remote", None)
+            client = self._new_client(dev, 3.0)
             self._client = client
-            ok = await self._connect_wait(client, 10.0)
+            ok = await self._connect_wait(client, 3.0)
 
+            if not ok:
+                # 兜底：扫一次（只在设备正好在广播时有用；HID 拿着连接时它不会广播）
+                self._log("语音：直连没成，扫一次看它在不在广播（它平时不广播，属正常）…")
+                found = None
+                try:
+                    found = await BleakScanner.find_device_by_address(self.addr, timeout=4.0)
+                except Exception as e:
+                    self._log(f"语音：扫描异常 {type(e).__name__}: {e}")
+                if found is None:
+                    self._log("语音：没扫到广播（多半被系统 HID 拿着连接）—— 重试连接")
+                    # ★ 这就是"按键能用、只有语音不行"的特征：系统 HID 攥着那唯一一条 BLE 连接，
+                    #   遥控器因此不广播，我们也建不起自己的 GATT 连接。连续几次都这样 → 自动解卡
+                    #   （用 Windows 的 Radio API 把蓝牙关开一次；跟设置里那个开关同一个机制，
+                    #    不需要管理员，也不会把电台留在禁用状态）。
+                    self._stuck = getattr(self, "_stuck", 0) + 1
+                    await self._maybe_unstick()
+                client = self._new_client(found or dev, 10.0)
+                self._client = client
+                ok = await self._connect_wait(client, 10.0)
+
+        client = self._client
         if not ok:
+            self._healed_fast_attempts = 0
             self.note = i18n.L(
                 "未连上（按一下遥控器任意键会重试；一直不行就点「重置蓝牙电台」）",
                 "Not connected (press any remote button to retry; if it keeps failing use "
@@ -1404,6 +1432,12 @@ class VoiceRole(threading.Thread):
             self.misses += 1
             self._log(f"语音：缺少 ATVV 特征（本次枚举到 {len(uuids)} 个服务："
                       f"{', '.join(uuids) or '空'}）")
+            if (self._just_healed and not self._healed_fast_scheduled
+                    and 4 <= len(uuids) <= 6):
+                self._healed_fast_scheduled = True
+                self._healed_fast_attempts = HEALED_FAST_TRIES
+                self._log(f"语音：刚自愈仍是 {len(uuids)} 服务残表；"
+                          f"接下来 {HEALED_FAST_TRIES} 轮改用快速重连")
             healed = False
             if self.misses >= 3:
                 # ★ 自愈重启前先把这条 GATT 连接**干净地断开**。
@@ -1455,6 +1489,7 @@ class VoiceRole(threading.Thread):
             return
 
         self.misses = 0
+        self._healed_fast_attempts = 0
         self._ever_ok = True                # 本次进程里真正拿到过 ATVV（会话自愈的前提）
         self.connected = True
         self.note = i18n.L("已连接", "Connected")

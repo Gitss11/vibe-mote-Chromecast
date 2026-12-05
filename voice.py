@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import math
+import os
 import threading
 import time
 
@@ -129,13 +130,21 @@ def _cable_naming_hint(en=False):
 
 
 UNSTICK_COOLDOWN = 600.0        # 自动解卡最短间隔（秒）：别把用户蓝牙反复关开
-AUTO_HEAL_COOLDOWN = 600.0      # 会话自愈（重启客户端）最短间隔（秒）
+AUTO_HEAL_COOLDOWN = 600.0      # 会话自愈（重启客户端）最短间隔（秒，单进程内）
 HEALED_FAST_TRIES = 5
 HEALED_FAST_TIMEOUT = 6.0
-HEALED_FAST_DELAY = 0.5
+HEALED_FAST_DELAY = 3.0         # A 方案：自愈后重连间隔（原 0.5s 乱撞会拖慢遥控器协商完整表）
 ATVV_AUDIO_TIMEOUT = 5.0
 ATVV_ZERO_AUDIO_STREAK = 3
 ATVV_AUDIO_RECOVERY_COOLDOWN = 60.0
+# A 方案：刚就绪/成功录音后的 0 帧宽限期——这期间按语音键多半是遥控器还没推流，
+# 不算音频故障，避免「0 帧→重连→残表→立即自愈」的误触发重启风暴。
+ATVV_ZERO_AUDIO_GRACE = 10.0
+# A 方案：跨进程自愈限流。只防病态抖动（极短时间反复重启），间隔调短到 15s——
+# 真断连恢复要立刻重启，不能被长限流挡住（用户实测 120s 限流挡了正当恢复 68 秒）。
+HEAL_MIN_GAP = 15.0
+HEAL_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "_voice_heal_last.txt")
 
 
 async def unstick_bluetooth():
@@ -880,6 +889,7 @@ class VoiceRole(threading.Thread):
         self._healed_fast_attempts = 0
         self._healed_fast_scheduled = not self._just_healed
         self._healed_addr_only = False
+        self._postheal_waited = False       # 实验A：本进程是否已做过重启后首次安静等待
         self.addr = addr
         cfg = dict(audio or {})
         self.gain = float(cfg.get("gain", 4.0))
@@ -920,6 +930,15 @@ class VoiceRole(threading.Thread):
         self._zero_audio_streak = 0
         self._last_audio_recovery = 0.0
         self._recover_audio_session = False
+        self._ready_at = 0.0                # A：本条连接「就绪」时刻（0 帧宽限期起点）
+        self._last_good_audio_at = 0.0      # A：最近一次真的收到音频帧的时刻
+        self._audio_resubs = 0              # A：本条连接上已原地重订阅音频通知的次数
+        # ---- 诊断观测（voice.diag=true 时输出 [diag] 日志；不改重连行为）----
+        self._link_down_at = 0.0            # 上次链路断开的 monotonic 时刻
+        self._diag_episode = 0              # 断连恢复 episode 计数
+        self._diag_attempt = 0              # 本 episode 内的连接尝试计数
+        self._diag_last_svcs = None         # 上次服务表签名（判断是否卡在同一张残表）
+        self._diag_attempt_t0 = 0.0         # 本次尝试起点
         self._pending_connects = set()
         self._cable_warned = False
         self._relay_warned = False
@@ -938,6 +957,76 @@ class VoiceRole(threading.Thread):
         靠"等"就把窗口全错过去了。按键钩子（keys.KeyTap.on_activity）负责叫醒这里。
         """
         self._poke.set()
+
+    # ---------- 诊断观测（voice.diag=true 才输出；纯观测，不改重连行为）----------
+    def _diag_on(self):
+        return bool((self.voice_spec or {}).get("diag", False))
+
+    def _dlog(self, msg):
+        if self._diag_on():
+            self._log("[diag] " + msg)
+
+    def _since_drop(self):
+        return (time.monotonic() - self._link_down_at) if self._link_down_at else -1.0
+
+    def _postheal_wait(self):
+        """实验A：自愈重启后、首次连接前的安静等待秒数（默认 0=立刻连）。"""
+        try:
+            return max(0.0, float((self.voice_spec or {}).get("postheal_wait", 0.0)))
+        except Exception:
+            return 0.0
+
+    def _postheal_delay(self):
+        """实验A：自愈后快速重连的间隔秒数（默认 HEALED_FAST_DELAY）。"""
+        try:
+            return max(0.2, float((self.voice_spec or {}).get("postheal_delay", HEALED_FAST_DELAY)))
+        except Exception:
+            return HEALED_FAST_DELAY
+
+    def _diag_session_info(self, client):
+        """把 WinRT GattSession 的关键参数打出来：MTU、能否维持连接、会话状态、缓存模式。"""
+        if not self._diag_on():
+            return
+        try:
+            be = client._backend
+            sess = getattr(be, "_session", None)
+            cached = getattr(be, "_use_cached_services", None)
+            if sess is not None:
+                self._dlog(f"GattSession status={sess.session_status} "
+                           f"can_maintain={sess.can_maintain_connection} "
+                           f"MTU(max_pdu)={sess.max_pdu_size} | use_cached_services={cached}")
+            else:
+                self._dlog(f"GattSession 无 | use_cached_services={cached}")
+        except Exception as e:
+            self._dlog(f"GattSession 读取失败 {type(e).__name__}: {e}")
+
+    async def _diag_link_state(self):
+        """读系统 HID 链路状态（建一个 WinRT 设备对象，读完立刻 close）。仅诊断用、低频。"""
+        try:
+            from winrt.windows.devices.bluetooth import (BluetoothLEDevice,
+                                                        BluetoothConnectionStatus)
+        except Exception:
+            return None
+        try:
+            n = int(str(self.addr).replace(":", "").replace("-", ""), 16)
+        except Exception:
+            return None
+        try:
+            dev = await asyncio.wait_for(
+                BluetoothLEDevice.from_bluetooth_address_async(n), 2.0)
+        except Exception:
+            return None
+        if dev is None:
+            return None
+        try:
+            up = bool(dev.connection_status == BluetoothConnectionStatus.CONNECTED)
+        except Exception:
+            up = None
+        try:
+            dev.close()
+        except Exception:
+            pass
+        return up
 
     async def _maybe_unstick(self):
         """连续几次"扫不到广播"之后**自动解卡**：把蓝牙关开一次。
@@ -988,6 +1077,20 @@ class VoiceRole(threading.Thread):
         #   "解卡解了个寂寞"。清零后按 6 秒节奏再试几轮，遥控器一醒就能接上。
         self._fails = 0
 
+    def _read_last_heal(self):
+        try:
+            with open(HEAL_STATE, encoding="utf-8") as f:
+                return float(f.read().strip())
+        except Exception:
+            return 0.0
+
+    def _write_last_heal(self, now):
+        try:
+            with open(HEAL_STATE, "w", encoding="utf-8") as f:
+                f.write(str(now))
+        except OSError:
+            pass
+
     def _maybe_auto_heal(self, n_services):
         """连得上、但服务表里没有 ATVV → **会话自愈**：重启整个客户端。
 
@@ -1006,6 +1109,10 @@ class VoiceRole(threading.Thread):
           · 没有接自愈回调（例如单测/嵌入用法）→ 什么都不做，交给上层日志提示。
         返回 True 表示已经触发（调用方就别再喊"请点重启"了）。
         """
+        if bool((self.voice_spec or {}).get("diag_no_heal", False)):
+            self._dlog(f"diag_no_heal：抑制自愈重启，留在本进程继续安静重试"
+                       f"（残表 {n_services} 服务，miss #{self.misses}，距断连 {self._since_drop():.1f}s）")
+            return False
         if not bool((self.voice_spec or {}).get("auto_heal", True)):
             return False
         if not self._ever_ok or self.on_auto_heal is None:
@@ -1013,14 +1120,32 @@ class VoiceRole(threading.Thread):
         now = time.time()
         if now - getattr(self, "_healed_at", 0.0) < AUTO_HEAL_COOLDOWN:
             return False
+        # 跨进程限流：只防「极短时间内反复重启」的病态抖动（HEAL_MIN_GAP 已调短到 15s）。
+        # 真断连后的恢复（_ever_ok=True，第一次残表）应当立刻重启——用户实测连续拔电池测试，
+        # 原来 120s 的限流把正当的立即自愈硬挡了 68 秒（miss #1→#6 一直"先不重启"）。
+        # 防误触发重启风暴如今主要靠 0 帧宽限 + 原地重订阅 + 单进程冷却，不再靠拉长跨进程间隔。
+        last = self._read_last_heal()
+        if last and now - last < HEAL_MIN_GAP:
+            self._log(i18n.L(
+                f"语音：{HEAL_MIN_GAP:.0f} 秒内已经自愈重启过（{now - last:.0f} 秒前）"
+                f"—— 这次先不重启，继续重连",
+                f"Voice: already auto-healed within {HEAL_MIN_GAP:.0f}s "
+                f"({now - last:.0f}s ago) — not restarting again; keep reconnecting"))
+            return False
         self._healed_at = now
+        self._write_last_heal(now)
+        head_cn = (f"连续 {self.misses} 次只枚举到 {n_services} 个服务（缺 ATVV）"
+                   if self.misses >= 3 else
+                   f"本进程刚才还好好的，这次只枚举到 {n_services} 个服务（缺 ATVV）")
+        head_en = (f"{self.misses} connects in a row showed only {n_services} services (ATVV missing)"
+                   if self.misses >= 3 else
+                   f"this process was fine just now; this connect showed only {n_services} "
+                   f"services (ATVV missing)")
         self._log(i18n.L(
-            f"语音：连续 {self.misses} 次只枚举到 {n_services} 个服务（缺 ATVV）—— "
-            f"进程里的蓝牙会话已经坏了，重连治不好。正在自动重启客户端恢复"
-            f"（10 分钟最多一次；要关掉可设 voice.auto_heal = false）…",
-            f"Voice: {self.misses} connects in a row showed only {n_services} services "
-            f"(ATVV missing) — this process's Bluetooth session is broken and reconnecting "
-            f"cannot fix it. Restarting the client automatically (at most once per 10 min; "
+            f"语音：{head_cn} —— 进程里的蓝牙会话已经坏了，重连治不好。正在自动重启客户端恢复"
+            f"（15 秒内不重复自愈；要关掉可设 voice.auto_heal = false）…",
+            f"Voice: {head_en} — this process's Bluetooth session is broken and reconnecting "
+            f"cannot fix it. Restarting the client automatically (no repeat within 15s; "
             f"disable with voice.auto_heal = false)…"))
         try:
             self.on_auto_heal()
@@ -1351,7 +1476,7 @@ class VoiceRole(threading.Thread):
                 self._fails = fails
                 delay = min(3.0 * (2 ** min(fails, 4)), 45.0)
                 if getattr(self, "_healed_fast_attempts", 0) > 0:
-                    delay = HEALED_FAST_DELAY
+                    delay = self._postheal_delay()   # 实验A：可调 postheal_delay
                 if getattr(self, "_recover_audio_session", False):
                     delay = HEALED_FAST_DELAY
                 if fails >= 8 and fails % 8 == 0:
@@ -1359,9 +1484,15 @@ class VoiceRole(threading.Thread):
                               f"若一直这样，关开一次蓝牙开关再重试")
             # 等退避，但遥控器一有按键活动就立刻重试（那会儿它刚醒，成功率最高）
             end = time.time() + delay
+            next_probe = time.time() + 5.0
             while (time.time() < end and not self.stop_flag.is_set()
                    and not self._poke.is_set()):
                 await asyncio.sleep(0.2)
+                if self._diag_on() and time.time() >= next_probe:
+                    next_probe = time.time() + 5.0
+                    st = await self._diag_link_state()
+                    self._dlog(f"退避中 HID链路={'通' if st else ('断' if st is False else '?')} "
+                               f"| 距断连 {self._since_drop():.1f}s | 本轮退避 {delay:.0f}s")
             if self._poke.is_set():
                 self._poke.clear()
                 self._log("语音：遥控器有按键活动 —— 不再退避，立刻重试连接")
@@ -1398,9 +1529,24 @@ class VoiceRole(threading.Thread):
         elapsed = time.monotonic() - started
         if elapsed >= 2.0:
             self._log(f"语音：按地址取设备对象耗时 {elapsed:.1f}s")
-        h = "%012X" % int(dev.bluetooth_address)
-        mac = ":".join(h[i:i + 2] for i in range(0, 12, 2))
-        return BLEDevice(mac, dev.name or "Chromecast Remote", dev)
+        try:
+            h = "%012X" % int(dev.bluetooth_address)
+            mac = ":".join(h[i:i + 2] for i in range(0, 12, 2))
+        except Exception:
+            mac = self.addr
+        try:
+            name = dev.name or "Chromecast Remote"
+        except Exception:
+            name = "Chromecast Remote"
+        # B 方案：bleak 3.x 连接只看 BLEDevice.address、完全不看 details（它自己再建 requester），
+        # 所以这个 dev 对连接没用，却是个没人关的 WinRT 引用——每轮漏一个，进程里越攒越多，
+        # 很可能就是它把卡死的 GATT 服务缓存攥住、只有重启进程才放得开。取完立刻 close。
+        try:
+            dev.close()
+            self._dlog("已 close 预取的 WinRT 设备对象（不再泄漏引用）")
+        except Exception:
+            pass
+        return BLEDevice(mac, name, None)
 
     async def _session(self):
         from bleak import BleakScanner
@@ -1421,10 +1567,22 @@ class VoiceRole(threading.Thread):
                                "No remote address yet (scan it on the Settings page)")
             return
         self._no_addr = False
+        if self._just_healed and not self._postheal_waited:
+            self._postheal_waited = True
+            self._dlog(f"实验A：postheal_wait={self._postheal_wait():.1f}s "
+                       f"postheal_delay={self._postheal_delay():.1f}s")
+            w = self._postheal_wait()
+            if w > 0:
+                self._dlog(f"实验A：重启后先安静等 {w:.1f}s 再连，让遥控器初始化")
+                await asyncio.sleep(w)
         if not await self._wait_pending_connects():
             self._log("语音：上一条超时连接仍在收尾，暂不并发重连")
             return
         await self._close_current()
+        self._diag_attempt += 1
+        self._diag_attempt_t0 = time.monotonic()
+        self._dlog(f"尝试 #{self._diag_attempt} | 距断连 {self._since_drop():.1f}s | "
+                   f"just_healed={self._just_healed} | misses={self.misses} | ever_ok={self._ever_ok}")
         self._log(f"语音：连接遥控器 {self.addr} …")
         used_fast = self._just_healed and self._healed_fast_attempts > 0
         ok = False
@@ -1472,6 +1630,7 @@ class VoiceRole(threading.Thread):
 
         client = self._client
         if not ok:
+            self._dlog(f"本轮未连上 | 距断连 {self._since_drop():.1f}s | 尝试 #{self._diag_attempt}")
             if not used_fast:
                 self._healed_fast_attempts = 0
             self.note = i18n.L(
@@ -1480,15 +1639,18 @@ class VoiceRole(threading.Thread):
                 "“Reset Bluetooth radio”)")
             return
         self._log(f"语音：已连接遥控器 {self.addr}")
+        self._dlog(f"BLE 连上耗时 {time.monotonic() - self._diag_attempt_t0:.1f}s")
+        self._diag_session_info(client)
         self._session_ok = True
         # 连接成功 → 不再是"扫不到广播"那种卡法，自动解卡计数清零。
         # ⚠ 但**连上 ≠ 能说话**：下面还要验 ATVV。以前这里直接当成功（连服务表都不看），
         #   导致"连上但只有 4 个通用服务"的坏会话每轮把计数清零，任何自愈都等不到。
         self._stuck = 0
 
-        chars, uuids = [], []
+        chars, uuids, full_uuids = [], [], []
         try:
             for s in client.services:
+                full_uuids.append(str(s.uuid).lower())
                 uuids.append(str(s.uuid).lower()[:8])
                 chars.extend(s.characteristics)
         except Exception as e:
@@ -1501,6 +1663,16 @@ class VoiceRole(threading.Thread):
                 if str(c.uuid).lower().startswith(prefix):
                     return c
             return None
+
+        sig = ",".join(uuids)
+        has_atvv = any(u.startswith("ab5e") for u in uuids)
+        self._dlog(f"服务表 {len(uuids)}个 [{sig or '空'}] ATVV={'有' if has_atvv else '无'} "
+                   f"| 距断连 {self._since_drop():.1f}s | "
+                   f"与上次{'相同' if sig == self._diag_last_svcs else '不同'}")
+        if has_atvv and not getattr(self, "_diag_full_uuids_logged", False):
+            self._diag_full_uuids_logged = True
+            self._dlog("完整服务UUID " + " | ".join(full_uuids))
+        self._diag_last_svcs = sig
 
         # 电量：在 ATVV 校验**之前**读。理由：服务表残缺（只剩 4 个通用服务）时 180F/0x2A19
         # 往往还在，先读出来能少一份疑问；读不到也不影响语音。
@@ -1531,6 +1703,8 @@ class VoiceRole(threading.Thread):
             self.misses += 1
             self._log(f"语音：缺少 ATVV 特征（本次枚举到 {len(uuids)} 个服务："
                       f"{', '.join(uuids) or '空'}）")
+            self._dlog(f"残表 miss #{self.misses} | 距断连 {self._since_drop():.1f}s | "
+                       f"尝试 #{self._diag_attempt} | 服务签名 {sig}")
             if (self._just_healed and not self._healed_fast_scheduled
                     and 4 <= len(uuids) <= 6):
                 self._healed_fast_scheduled = True
@@ -1539,7 +1713,11 @@ class VoiceRole(threading.Thread):
                 self._log(f"语音：刚自愈仍是 {len(uuids)} 服务残表；"
                           f"接下来 {HEALED_FAST_TRIES} 轮改用快速重连")
             healed = False
-            if self.misses >= 3:
+            # A 方案：本进程曾经成功过（_ever_ok）→ 第一次残表就立刻自愈，不等 3 次。
+            # 数据证明本进程残表永远好不了（10 分钟 44 次同一张 4 服务表），等就是白等。
+            # 本进程从没成功过（如刚自愈起来的新进程）仍等满 3 次，避免误判/重启风暴。
+            need_heal = self.misses >= 3 or (self._ever_ok and self.misses >= 1)
+            if need_heal:
                 # ★ 自愈重启前先把这条 GATT 连接**干净地断开**。
                 #   真机日志（2026-11-22）：重启后新进程连续 8 次只拿到 6 个服务
                 #   （含 ae40 / d343bfc0、没有 ab5e），整整 30 秒才恢复 —— 这不是新
@@ -1551,10 +1729,10 @@ class VoiceRole(threading.Thread):
                 except Exception:
                     pass
                 healed = self._maybe_auto_heal(len(uuids))
-            if (self.misses >= 3 and not healed
+            if (need_heal and not healed
                     and not getattr(self, "_heal_pending", False)):
                 if self._ever_ok:
-                    self._log("语音：连续 3 次看不到 ATVV —— 这个进程里的蓝牙会话已经"
+                    self._log(f"语音：{self.misses} 次看不到 ATVV —— 这个进程里的蓝牙会话已经"
                               "乱了。请点「重启」重新拉起客户端（重连治不好）。")
                 elif self._just_healed and not getattr(self, "_variant_hinted", False):
                     # 本进程是刚自愈重启拉起来的：它**知道**这支遥控器有语音（上一进程拿到过），
@@ -1724,6 +1902,10 @@ class VoiceRole(threading.Thread):
         else:
             self._log(f"语音：✗ 认不出语音键目标 {self.voice_spec} —— 语音键不会发任何键")
         self._log("语音：就绪 —— 按住遥控器【语音键】说话，松开即停")
+        self._ready_at = time.monotonic()   # A：0 帧宽限期起点
+        self._audio_resubs = 0              # A：新连接重置原地重订阅计数
+        self._dlog(f"✓ 完整表就绪 | 距断连 {self._since_drop():.1f}s | "
+                   f"本进程尝试 #{self._diag_attempt} | 经过自愈重启={self._just_healed}")
 
         disc = asyncio.Event()
 
@@ -1739,6 +1921,14 @@ class VoiceRole(threading.Thread):
         try:
             while not self.stop_flag.is_set():
                 if self._recover_audio_session:
+                    # A：第一次缺帧先在原连接上重订阅音频通知，不拆连接（拆连接→残表→误重启）
+                    if self._audio_resubs < 1:
+                        self._audio_resubs += 1
+                        self._recover_audio_session = False
+                        if await self._resubscribe_audio(client, audio, on_audio):
+                            self._log("语音：已在原连接上重订阅音频通知（不重连）…")
+                            continue
+                        self._recover_audio_session = True
                     self._log("语音：重新建立音频通知会话…")
                     break
                 if not client.is_connected:
@@ -1751,6 +1941,11 @@ class VoiceRole(threading.Thread):
             if pending:
                 await asyncio.gather(*tuple(pending), return_exceptions=True)
             self.connected = False
+            self._link_down_at = time.monotonic()
+            self._diag_episode += 1
+            self._diag_attempt = 0
+            self._diag_last_svcs = None
+            self._dlog(f"链路断开 episode=#{self._diag_episode}（开始计时）")
             self.note = i18n.L("已断开", "Disconnected")
             self._finish_stream("连接结束", count_zero=False)
             await self._close_current()
@@ -1815,9 +2010,27 @@ class VoiceRole(threading.Thread):
         sample_rate = 8000 if self._negotiated_codec == 1 else 16000
         return (self._session_audio_bytes * 2 + self._session_predictor_samples) / sample_rate
 
+    async def _resubscribe_audio(self, client, audio, on_audio):
+        """A：在原连接上重新订阅音频通知（stop_notify + start_notify），不关连接、不重连。"""
+        try:
+            try:
+                await client.stop_notify(audio)
+            except Exception:
+                pass
+            await client.start_notify(audio, on_audio)
+            return True
+        except Exception as e:
+            self._log(f"语音：原地重订阅音频通知失败（{type(e).__name__}: {e}）")
+            return False
+
     def _register_zero_audio(self):
-        self._zero_audio_streak += 1
         now = time.monotonic()
+        since = now - max(self._ready_at, self._last_good_audio_at)
+        if since < ATVV_ZERO_AUDIO_GRACE:
+            self._log(f"语音：0 帧音频（距上次就绪/成功录音 {since:.0f}s，"
+                      f"{ATVV_ZERO_AUDIO_GRACE:.0f} 秒宽限期内不计次）")
+            return
+        self._zero_audio_streak += 1
         if (self._zero_audio_streak >= ATVV_ZERO_AUDIO_STREAK
                 and now - self._last_audio_recovery >= ATVV_AUDIO_RECOVERY_COOLDOWN):
             self._last_audio_recovery = now
@@ -1837,6 +2050,7 @@ class VoiceRole(threading.Thread):
             self._stream_generation += 1
             if n:
                 self._zero_audio_streak = 0
+                self._last_good_audio_at = time.monotonic()
                 self._log(f"语音：▲ 结束（{reason}；本段 {n} 帧音频 ≈ "
                           f"{self._session_seconds():.1f}s）")
                 if self.sink is None:

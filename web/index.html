@@ -953,6 +953,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       <section class="page" id="page-log" hidden>
         <div class="log-toolbar">
           <label class="switch"><input type="checkbox" id="pauseScroll"><span data-i18n="log.pause">暂停滚动</span></label>
+          <label class="switch" data-i18n-title="log.diagTip" title="输出 [diag] 细日志：每次连接的耗时、服务表、GattSession/MTU、HID 链路状态，用于排查断连恢复问题"><input type="checkbox" id="diagToggle"><span data-i18n="log.diag">诊断日志</span></label>
           <button class="btn ml-auto" type="button" id="btnClearLog" data-i18n="log.clear">清屏</button>
         </div>
         <div class="log-box" id="logBox">
@@ -1337,6 +1338,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'log.clear': '清屏',
       'log.empty': '等待日志…',
       'log.cleared': '已清屏（不影响后端日志）',
+      'log.diag': '诊断日志',
+      'log.diagTip': '输出 [diag] 细日志：每次连接的耗时、服务表、GattSession/MTU、HID 链路状态，用于排查断连恢复问题',
       'act.start': '启动',
       'act.stop': '停止',
       'act.restart': '重启',
@@ -1751,6 +1754,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'log.clear': 'Clear',
       'log.empty': 'Waiting for logs…',
       'log.cleared': 'Cleared (backend logs are unaffected)',
+      'log.diag': 'Diagnostics',
+      'log.diagTip': 'Emit verbose [diag] logs: per-connect timing, service table, GattSession/MTU, HID link state — for troubleshooting disconnect recovery',
       'act.start': 'Start',
       'act.stop': 'Stop',
       'act.restart': 'Restart',
@@ -2791,7 +2796,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       voice: {
         mode: (r.voice && r.voice.mode) || 'hold',
         key: (r.voice && r.voice.key) || '',
-        mods: (r.voice && Array.isArray(r.voice.mods)) ? r.voice.mods.slice() : []
+        mods: (r.voice && Array.isArray(r.voice.mods)) ? r.voice.mods.slice() : [],
+        diag: !!(r.voice && r.voice.diag)
       },
       audio: {
         gain: (r.audio && typeof r.audio.gain === 'number') ? r.audio.gain : 4.0,
@@ -2819,6 +2825,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     }
     $('#agc').checked = !!config.audio.agc;
     $('#relay').checked = !!config.audio.relay;
+    var dt = $('#diagToggle');
+    if (dt && document.activeElement !== dt) dt.checked = !!config.voice.diag;
   }
 
   /* ==================== 日志 ==================== */
@@ -3929,6 +3937,15 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     // 日志页
     $('#pauseScroll').addEventListener('change', function (e) {
       logPaused = !!e.target.checked;
+    });
+    $('#diagToggle').addEventListener('change', function (e) {
+      if (!config || !configLoaded) {
+        e.target.checked = false;
+        toast(t('toast.notLoaded'), true);
+        return;
+      }
+      config.voice.diag = !!e.target.checked;
+      saveConfig().then(function (ok) { if (!ok) renderConfigAll(); });
     });
     $('#btnClearLog').addEventListener('click', function () {
       var box = $('#logBox');

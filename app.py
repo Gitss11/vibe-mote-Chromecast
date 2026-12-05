@@ -50,7 +50,7 @@ if HERE not in sys.path:
 import i18n  # noqa: E402  （必须在 sys.path 之后就位）
 
 APP_NAME = "VibeMote"
-APP_VERSION = "1.3.5"          # 报 bug 时请带上这个版本号（界面「设置 → 界面」能看到）
+APP_VERSION = "1.3.15"         # 报 bug 时请带上这个版本号（界面「设置 → 界面」能看到）
 WEB = os.path.join(HERE, "web")
 CONFIG = os.path.join(HERE, "config.json")
 REQUIREMENTS = os.path.join(HERE, "requirements.txt")
@@ -333,9 +333,15 @@ def save_config(cfg):
     # 自愈类开关是"高级选项"，界面里没有编辑器 —— 保存时要原样带过去，
     # 否则用户手写进 config.json 的 auto_heal=false 会被下一次「保存」冲掉，
     # 表现为"关掉了却还在自动重启"。
-    for _flag in ("auto_unstick", "auto_heal"):
+    for _flag in ("auto_unstick", "auto_heal", "diag", "diag_no_heal"):
         if _flag in v:
             clean["voice"][_flag] = bool(v[_flag])
+    for _flag in ("postheal_wait", "postheal_delay"):   # 实验A 数值旋钮，按 float 保留
+        if _flag in v:
+            try:
+                clean["voice"][_flag] = float(v[_flag])
+            except Exception:
+                pass
     a = cfg.get("audio") or {}
     clean["audio"] = {"gain": float(a.get("gain", 4.0)),
                       "agc": bool(a.get("agc", True)),
@@ -2881,7 +2887,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 否则用户手写的 auto_heal=false 一点「保存」就没了。
                 old_v = merged.get("voice") or {}
                 new_v = dict(body["voice"])
-                for _flag in ("auto_unstick", "auto_heal"):
+                for _flag in ("auto_unstick", "auto_heal", "diag", "diag_no_heal", "postheal_wait", "postheal_delay"):
                     if _flag in old_v and _flag not in new_v:
                         new_v[_flag] = old_v[_flag]
                 merged["voice"] = new_v
@@ -2986,7 +2992,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 预设只给 mode/key/mods —— 自愈开关不是预设的一部分，得留着
                 voice = dict(voice)
                 _old_v = merged.get("voice") or {}
-                for _flag in ("auto_unstick", "auto_heal"):
+                for _flag in ("auto_unstick", "auto_heal", "diag", "diag_no_heal", "postheal_wait", "postheal_delay"):
                     if _flag in _old_v:
                         voice[_flag] = _old_v[_flag]
                 merged["voice"] = voice

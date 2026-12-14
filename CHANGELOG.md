@@ -1,5 +1,21 @@
 # 更新日志
 
+## v1.3.16
+
+### 修复
+
+- **frida 运行时不再堆在系统临时目录（`%LOCALAPPDATA%\Temp`）**：
+  - frida 每次 attach 都会把各架构的 `frida-helper-*.exe` / `frida-agent.dll`
+    解压到一个 `frida-<随机>` 临时目录再用（每次约 50MB），默认落在系统 Temp，
+    跑久了会攒下几十个、占上 GB。现在在 `import frida` 之前把本进程的
+    `TMP`/`TEMP` 指向**程序目录下的 `_frida_runtime\`**（frida 经 `GetTempPathW()`
+    取落点，该 API 按 `TMP → TEMP → 用户临时目录` 读取），解压全部收拢到本地、
+    随程序目录一起清理，不再写系统 Temp。
+  - **重启/停止时自动清空**：新进程启动（含自愈/手动重启）与停止时，都会清掉
+    `_frida_runtime\` 里上一次留下的 `frida-*` 子目录（尽力而为），目录里始终只保留
+    当前进程正在用的那一份，不会越攒越大。
+  - 不影响语音（语音不需要 frida），也只动 `_frida_runtime` 下的 `frida-*` 子目录。
+
 ## v1.3.15
 
 ### 修复

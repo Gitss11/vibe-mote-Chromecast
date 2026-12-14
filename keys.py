@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import threading
 import time
 import winreg
@@ -31,6 +32,47 @@ import i18n
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TAP_JS = os.path.join(HERE, "tap.js")
+
+# Frida 每次 attach 都会把各架构的 frida-helper / frida-agent.dll 解压到一个
+# 临时目录再用（名字形如 frida-<随机>），默认落在系统 %LOCALAPPDATA%\Temp，
+# 跑久了会攒下一大堆、每次约 50MB。它的落点来自 GetTempPathW()，而后者按
+# 环境变量 TMP → TEMP → 用户临时目录 的顺序取 —— 所以在 import frida 之前把
+# TMP/TEMP 指到程序目录下的这个持久化子目录，就能把 frida 的解压收拢到本地、
+# 随程序一起清理。只影响本进程的临时目录（全程都从 HERE 取脚本，不依赖别处的
+# 临时文件），不影响语音。
+FRIDA_RUNTIME = os.path.join(HERE, "_frida_runtime")
+
+
+def clear_frida_runtime():
+    """清空 _frida_runtime\\ 里上一次留下的 frida-<随机> 解压目录（尽力而为）。
+
+    在「重启/启动时」调用：老进程已退出、新进程还没 attach，这时清掉旧目录
+    最干净；万一还有残留的 helper 占着文件，ignore_errors 忽略即可 —— 新进程
+    attach 时会另建一个自己的目录，不会冲突。只动 FRIDA_RUNTIME 下的 frida-*
+    子目录，不碰别的。
+    """
+    try:
+        for name in os.listdir(FRIDA_RUNTIME):
+            if not name.startswith("frida-"):
+                continue
+            shutil.rmtree(os.path.join(FRIDA_RUNTIME, name), ignore_errors=True)
+    except OSError:
+        pass
+
+
+def redirect_frida_temp():
+    """把 frida 的临时解压目录引导到程序目录下的 _frida_runtime\\。
+
+    必须在**第一次 import frida 之前**调用（frida-core 在首次使用时读一次
+    GetTempPathW）。幂等，可重复调用。
+    """
+    try:
+        os.makedirs(FRIDA_RUNTIME, exist_ok=True)
+        os.environ["TMP"] = FRIDA_RUNTIME
+        os.environ["TEMP"] = FRIDA_RUNTIME
+    except Exception:
+        # 建不出来就退回系统默认临时目录，不影响按键映射本身
+        pass
 
 # ============================================================ 常量表
 # 键名 -> 虚拟键码。界面里能选到的名字就是这张表的键。
@@ -580,6 +622,12 @@ class KeyTap(threading.Thread):
 
     # ---------- 主循环 ----------
     def run(self):
+        # 让 frida 的运行时解压落在程序目录的 _frida_runtime\（见模块顶部说明），
+        # 必须在 import frida 之前调用 —— 首次 attach 时 frida-core 才读 TEMP。
+        redirect_frida_temp()
+        # 重启/启动时先清掉上一次留下的 frida-<随机> 目录（尽力而为）：老进程
+        # 已经退出、本进程还没 attach，此刻清最干净，避免 _frida_runtime 越攒越大。
+        clear_frida_runtime()
         try:
             import frida
         except ImportError:
@@ -918,3 +966,5 @@ class KeyTap(threading.Thread):
         self._session = None
         self.ready = False
         self.note = i18n.L("已停止", "Stopped")
+        # 停止时顺手清掉 frida 的临时解压目录（尽力而为，占用的文件会被忽略）
+        clear_frida_runtime()
